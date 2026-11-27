@@ -32,9 +32,17 @@ DEFAULT_WAIT_SECONDS = 45.0
 RETRY_INTERVAL_SECONDS = 2.0
 _UNSET = object()
 
+# Profile names, in order of preference, that mark a mouse's everyday
+# profile. ``--desktop`` loads it, e.g. from the login autostart entry.
+DESKTOP_PROFILE_NAMES = ("desktop", "default")
+
 
 class ProfileCliError(Exception):
     """A user-facing profile selection or activation error."""
+
+
+class DesktopProfileMissingError(Exception):
+    """None of the selected mice has a profile called Desktop or Default."""
 
 
 def _profile_name(device, profile, names: ProfileNameStore) -> str:
@@ -165,6 +173,50 @@ def activate_profile(
     )
 
 
+def find_desktop_profile(device, names, virtual_profiles):
+    """Return ``(name, virtual)`` for the device's desktop profile, or None.
+
+    A virtual profile is preferred over an onboard slot of the same name:
+    loading the virtual snapshot resets whatever a game left in the slot.
+    """
+    virtual = virtual_profiles.list_for_model(device.model)
+    for wanted in DESKTOP_PROFILE_NAMES:
+        for profile in virtual:
+            name = profile.get("name")
+            if isinstance(name, str) and name.casefold() == wanted:
+                return name, True
+        for profile in device.profiles:
+            name = _profile_name(device, profile, names)
+            if name.casefold() == wanted:
+                return name, False
+    return None
+
+
+def activate_desktop_profile(device, names, virtual_profiles) -> str:
+    found = find_desktop_profile(device, names, virtual_profiles)
+    if found is None:
+        raise DesktopProfileMissingError(
+            f"{device.name} has no profile called 'Desktop' or 'Default'"
+        )
+    name, virtual = found
+    return activate_profile(device, name, names, virtual_profiles, virtual_only=virtual)
+
+
+def filter_devices(devices, selector: Optional[str] = None):
+    """Return every device matching ``selector`` (all devices when unset)."""
+    if not selector:
+        return list(devices)
+    needle = selector.casefold()
+    return [
+        device
+        for device in devices
+        if any(
+            needle in str(value).casefold()
+            for value in (device.name, device.model, device.id)
+        )
+    ]
+
+
 def list_profiles(device, names, virtual_profiles) -> str:
     lines = [f"Device: {device.name} ({device.model})", "Onboard profiles:"]
     for profile in device.profiles:
@@ -189,6 +241,14 @@ def _parser() -> argparse.ArgumentParser:
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--profile", help="Onboard slot number or profile name")
     action.add_argument("--list", action="store_true", help="List available profiles")
+    action.add_argument(
+        "--desktop",
+        action="store_true",
+        help=(
+            "Load the profile called 'Desktop' (or 'Default') on every "
+            "connected mouse, or only on --device"
+        ),
+    )
     parser.add_argument(
         "--virtual", action="store_true", help="Only match a virtual profile"
     )
@@ -292,6 +352,73 @@ def switch_with_retry(
             sleep(min(RETRY_INTERVAL_SECONDS, max(remaining, 0.1)))
 
 
+def switch_desktop_with_retry(
+    args,
+    *,
+    ratbagd_api_version: int,
+    config_dir: Path,
+    deadline: float,
+    monotonic=time.monotonic,
+    sleep=time.sleep,
+    open_devices=None,
+    make_stores=None,
+) -> list:
+    """Load the desktop profile on every selected mouse.
+
+    Mice that already switched are not touched again when a retry is needed
+    for another one. Returns one message per mouse.
+    """
+    open_devices = open_devices or (
+        lambda: filter_devices(Ratbagd(ratbagd_api_version).devices, args.device)
+    )
+
+    def default_stores():
+        virtual_profiles = VirtualProfileStore(config_dir / "virtual_profiles.json")
+        virtual_profiles.migrate_g502_profiles()
+        return ProfileNameStore(), virtual_profiles
+
+    make_stores = make_stores or default_stores
+    done = {}
+    missing = {}
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            devices = open_devices()
+            if not devices:
+                if args.device:
+                    raise ProfileCliError(f"No device matches {args.device!r}")
+                raise ProfileCliError("No supported mouse was found")
+            names, virtual_profiles = make_stores()
+            for device in devices:
+                if device.id in done or device.id in missing:
+                    continue
+                try:
+                    done[device.id] = activate_desktop_profile(
+                        device, names, virtual_profiles
+                    )
+                except DesktopProfileMissingError as error:
+                    missing[device.id] = str(error)
+            if not done:
+                raise DesktopProfileMissingError("; ".join(missing.values()))
+            return list(done.values()) + list(missing.values())
+        except _FATAL_ERRORS + (DesktopProfileMissingError,):
+            raise
+        except _TRANSIENT_ERRORS as error:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                if done:
+                    return list(done.values()) + [str(error)]
+                raise
+            if attempt == 1:
+                print(
+                    f"piper-profile: {error}; retrying for up to "
+                    f"{remaining:.0f}s",
+                    file=sys.stderr,
+                )
+            sleep(min(RETRY_INTERVAL_SECONDS, max(remaining, 0.1)))
+
+
 def _run_command(command) -> int:
     """Run the game and return its exit code, forwarding termination signals."""
     try:
@@ -354,6 +481,26 @@ def main(ratbagd_api_version: int, argv=None) -> int:
         except (_FATAL_ERRORS, _TRANSIENT_ERRORS) as error:
             print(f"piper-profile: {error}", file=sys.stderr)
             return 1
+        return 0
+
+    if args.desktop:
+        if command:
+            print("piper-profile: --desktop does not launch a command", file=sys.stderr)
+            return 2
+        try:
+            messages = switch_desktop_with_retry(
+                args,
+                ratbagd_api_version=ratbagd_api_version,
+                config_dir=config_dir,
+                deadline=time.monotonic() + args.wait,
+            )
+        except (
+            _FATAL_ERRORS + _TRANSIENT_ERRORS + (DesktopProfileMissingError,)
+        ) as error:
+            print(f"piper-profile: {error}", file=sys.stderr)
+            return 1
+        for message in messages:
+            print(message, file=sys.stderr)
         return 0
 
     if not command:

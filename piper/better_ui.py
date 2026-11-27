@@ -39,6 +39,7 @@ from .ratbagd import (
     N_,
     evcode_to_str,
 )
+from .profile_cli import DESKTOP_PROFILE_NAMES
 from .profilenames import ProfileNameStore
 from .svg import get_svg
 from .virtualprofiles import (
@@ -991,8 +992,6 @@ class BetterUiApplication(Adw.Application):
         button.set_popover(popover)
         return button
 
-    _DESKTOP_PROFILE_NAMES = ("desktop", "default")
-
     @staticmethod
     def _steam_launch_option(
         device,
@@ -1013,7 +1012,7 @@ class BetterUiApplication(Adw.Application):
             if (
                 isinstance(candidate_name, str)
                 and candidate_name.casefold()
-                in BetterUiApplication._DESKTOP_PROFILE_NAMES
+                in DESKTOP_PROFILE_NAMES
                 and candidate is not virtual_profile
             ):
                 restore = candidate_name

@@ -298,6 +298,23 @@ pieces:
 Profile errors are printed to Steam's launch log but do not prevent the game
 from starting.
 
+## Load the desktop profile at login
+
+`./install-user.sh` also installs an autostart entry,
+`~/.config/autostart/piper-desktop-profile.desktop`, that runs
+
+```sh
+~/.local/bin/piper-profile --desktop --wait 120
+```
+
+when you log in. It loads the profile called "Desktop" (or "Default") on every
+connected mouse, so a game profile left behind by a crash or a game that was
+killed does not stick around. A virtual profile with that name wins over an
+onboard slot with the same name. Mice without such a profile are skipped. Add
+`--device TEXT` to limit it to one mouse. Disable it in your desktop's
+autostart settings or by deleting the file; set `PIPER_NO_AUTOSTART=1` when
+running `./install-user.sh` to skip installing it.
+
 ## Development
 
 Run all repository tests:

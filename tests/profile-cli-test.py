@@ -8,11 +8,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from piper.profile_cli import (  # noqa: E402
+    DesktopProfileMissingError,
     ProfileCliError,
     _parser,
+    activate_desktop_profile,
     activate_profile,
     list_profiles,
     select_device,
+    switch_desktop_with_retry,
     switch_with_retry,
 )
 
@@ -238,6 +241,104 @@ class ProfileCliTest(unittest.TestCase):
         )
 
         self.assertEqual(args.command, ["--", "/path/to/game", "--fullscreen"])
+
+    def test_desktop_prefers_virtual_profile_over_onboard_alias(self):
+        device = FakeDevice()
+        device.profiles[0].is_active = False
+        device.profiles[1].is_active = True
+        device.active_profile = device.profiles[1]
+        # Slot 1 still carries the alias of an earlier Desktop load.
+        names = FakeNames({0: "Desktop"})
+
+        message = activate_desktop_profile(
+            device, names, FakeVirtualProfiles([virtual_profile("Desktop")])
+        )
+
+        self.assertEqual(message, "Loaded virtual profile 'Desktop' into slot 2")
+
+    def test_desktop_falls_back_to_onboard_default(self):
+        device = FakeDevice()
+        names = FakeNames({1: "Default"})
+
+        message = activate_desktop_profile(device, names, FakeVirtualProfiles())
+
+        self.assertEqual(message, "Activated onboard profile 'Default'")
+        self.assertTrue(device.profiles[1].is_active)
+
+    def test_desktop_missing_is_reported(self):
+        with self.assertRaises(DesktopProfileMissingError):
+            activate_desktop_profile(FakeDevice(), FakeNames(), FakeVirtualProfiles())
+
+    def test_desktop_switches_every_mouse_that_has_one(self):
+        with_desktop = FakeDevice(name="G502 X", model="x")
+        with_desktop.id = "a"
+        without = FakeDevice(name="G502", model="y")
+        without.id = "b"
+        stores = {"x": [virtual_profile("Desktop")], "y": []}
+
+        class PerModel:
+            def list_for_model(self, model):
+                return stores[model]
+
+        class PerDeviceNames:
+            def __init__(self):
+                self.aliases = {}
+
+            def get(self, device, profile):
+                return self.aliases.get((device.id, profile.index))
+
+            def set(self, device, profile, name):
+                self.aliases[(device.id, profile.index)] = name
+
+        args = _parser().parse_args(["--desktop"])
+        messages = switch_desktop_with_retry(
+            args,
+            ratbagd_api_version=2,
+            config_dir=Path("/nonexistent"),
+            deadline=10.0,
+            monotonic=lambda: 0.0,
+            sleep=lambda _seconds: None,
+            open_devices=lambda: [with_desktop, without],
+            make_stores=lambda: (PerDeviceNames(), PerModel()),
+        )
+
+        self.assertEqual(
+            messages,
+            [
+                "Loaded virtual profile 'Desktop' into slot 1",
+                "G502 has no profile called 'Desktop' or 'Default'",
+            ],
+        )
+        self.assertEqual(with_desktop.commit_count, 1)
+        self.assertEqual(without.commit_count, 0)
+
+    def test_desktop_waits_for_the_mouse_at_login(self):
+        device = FakeDevice()
+        attempts = []
+
+        def open_devices():
+            attempts.append(1)
+            return [] if len(attempts) < 3 else [device]
+
+        clock = [0.0]
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        args = _parser().parse_args(["--desktop"])
+        messages = switch_desktop_with_retry(
+            args,
+            ratbagd_api_version=2,
+            config_dir=Path("/nonexistent"),
+            deadline=30.0,
+            monotonic=lambda: clock[0],
+            sleep=sleep,
+            open_devices=open_devices,
+            make_stores=lambda: (FakeNames({1: "Desktop"}), FakeVirtualProfiles()),
+        )
+
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(messages, ["Activated onboard profile 'Desktop'"])
 
 
 if __name__ == "__main__":

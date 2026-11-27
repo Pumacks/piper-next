@@ -32,6 +32,25 @@ if [ -f "$desktop_file" ]; then
     sed -i "s|^Exec=.*|Exec=$install_prefix/bin/piper-better-ui|" "$desktop_file"
 fi
 
+# Load the "Desktop" profile when the user logs in, undoing whatever game
+# profile a crashed or killed game left on the mouse.
+if [ "${PIPER_NO_AUTOSTART:-0}" != 1 ]; then
+    autostart_dir="${XDG_CONFIG_HOME:-$HOME/.config}/autostart"
+    mkdir -p "$autostart_dir"
+    cat > "$autostart_dir/piper-desktop-profile.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Piper desktop profile
+Comment=Load the mouse profile called Desktop at login
+Exec=$install_prefix/bin/piper-profile --desktop --wait 120
+Icon=org.freedesktop.Piper
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5
+EOF
+fi
+
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$install_prefix/share/applications"
 fi
